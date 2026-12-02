@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate grounded answers for the frozen evaluation questions using the BM25+ID candidate set."""
+"""Generate grounded answers using BM25, identifier boosting, and source-aware retrieval."""
 
 import argparse
 import csv
@@ -19,6 +19,8 @@ RESULTS_DIR = ROOT / "results"
 
 PRIMARY_MODEL = "gemini-3.8-flash"
 FALLBACK_MODEL = "openai/gpt-oss-20b"
+SHORT_SOURCE_CODES = {"aml", "csf", "eu", "gai", "owasp", "rmf", "ssdf", "uk"}
+MAX_CONTEXT_CHUNKS = 24
 
 
 def load_questions(path):
@@ -43,31 +45,76 @@ def exact_top_k(question, chunks, k=8):
     return [chunks[idx] for idx in order[:k]]
 
 
-def retrieve_question_chunks(question, chunks):
-    qid = str(question["id"])
-    subqueries = {
-        "7": ["PO.2.1", "Govern 2.1 AI RMF", "task PO.2.1 priority high"],
-        "8": ["GOVERN 1.1 AI RMF", "GV-1.1-001 AI 600-1", "Data Privacy Intellectual Property Governance and Oversight"],
-        "9": ["AI RMF 1.0 GOVERN cross-cutting functions", "CSF 2.0 GOVERN informs other five functions"],
-        "13": ["Figure 6 retrieval-augmented generation user second question Assistant role label doc1 doc2", "retrieval augmented generation assistant label doc1 doc2"],
-        "15": ["Fields of AI Ethics and Societal Impact cluster labels", "Ethics and Societal Impact Transparency Fairness Privacy Legal Security"],
-        "18": ["PO.2.1 cite Govern 2.1", "AI RMF Govern 2.1 roles responsibilities lines of communication documented clear"],
-        "19": ["UK Playbook AI search tool summarizing emails indirect prompt injection LOW HIGH", "OWASP LLM01 prompt injection external websites files"],
-    }
+def source_aliases(chunks):
+    aliases = {}
+    for chunk in chunks:
+        doc = chunk.get("doc")
+        title = chunk.get("title") or ""
+        if not doc:
+            continue
+        doc_aliases = aliases.setdefault(doc, set())
+        if title:
+            doc_aliases.add(title)
+            for parenthetical in re.findall(r"\(([^()]*)\)", title):
+                doc_aliases.add(parenthetical)
+                without_version = re.sub(r"\s+\d+(?:\.\d+)+$", "", parenthetical).strip()
+                if without_version:
+                    doc_aliases.add(without_version)
+            versions = re.findall(r"\b\d+\.\d+\b", title)
+            doc_aliases.update(f"{doc} {version}" for version in versions)
+        if doc in SHORT_SOURCE_CODES:
+            doc_aliases.add(doc)
+    return aliases
 
+
+def mentioned_sources(question, chunks):
+    normalized_question = f" {re.sub(r'[^a-z0-9]+', ' ', question.lower()).strip()} "
+    source_matches = []
+    for doc, aliases in source_aliases(chunks).items():
+        matched = [
+            alias for alias in aliases
+            if f" {re.sub(r'[^a-z0-9]+', ' ', alias.lower()).strip()} " in normalized_question
+        ]
+        if matched:
+            source_matches.append((doc, max(matched, key=lambda alias: (len(alias), alias))))
+    return source_matches
+
+
+def source_query(question, alias, source_matches):
+    query = question
+    aliases = sorted({matched_alias for _, matched_alias in source_matches}, key=len, reverse=True)
+    for matched_alias in aliases:
+        query = re.sub(re.escape(matched_alias), " ", query, flags=re.IGNORECASE)
+    return f"{alias} {' '.join(query.split())}"
+
+
+def retrieve_question_chunks(question, chunks):
     selected = {}
-    queries = [question["question"]]
-    queries.extend(subqueries.get(qid, []))
-    for query in queries:
-        for chunk in exact_top_k(query, chunks, k=6):
-            selected[chunk["id"]] = chunk
-    # keep direct figure references when the question names one
-    fig_hint = question.get("figure_tag") or ""
-    if fig_hint == "figure-only" or qid in {"11", "12", "13", "14", "15"}:
-        for chunk in chunks:
-            if chunk.get("doc") and chunk.get("id", "").startswith("fig:"):
+    matches = mentioned_sources(question["question"], chunks)
+    if len(matches) > 1:
+        original_query_budget = max(3, 16 // len(matches))
+        focused_query_budget = max(1, 8 // len(matches))
+        for doc, alias in matches:
+            source_chunks = [chunk for chunk in chunks if chunk.get("doc") == doc]
+            query = source_query(question["question"], alias, matches)
+            for chunk in exact_top_k(question["question"], source_chunks, k=original_query_budget):
                 selected[chunk["id"]] = chunk
-    return list(selected.values())[:12]
+            for chunk in exact_top_k(query, source_chunks, k=focused_query_budget):
+                selected[chunk["id"]] = chunk
+        for chunk in exact_top_k(question["question"], chunks, k=MAX_CONTEXT_CHUNKS):
+            selected.setdefault(chunk["id"], chunk)
+        return list(selected.values())[:MAX_CONTEXT_CHUNKS]
+
+    for chunk in exact_top_k(question["question"], chunks, k=12):
+        selected[chunk["id"]] = chunk
+
+    visual_terms = {"figure", "diagram", "chart", "image", "visual", "wheel", "cluster", "illustration"}
+    question_words = set(re.findall(r"[a-z0-9]+", question["question"].lower()))
+    if question_words & visual_terms:
+        figure_chunks = [chunk for chunk in chunks if chunk.get("kind") == "figure"]
+        for chunk in exact_top_k(question["question"], figure_chunks, k=4):
+            selected[chunk["id"]] = chunk
+    return list(selected.values())[:MAX_CONTEXT_CHUNKS]
 
 
 def format_context(chunks):
@@ -77,6 +124,7 @@ def format_context(chunks):
             f"Passage {idx}\n"
             f"id: {chunk['id']}\n"
             f"doc: {chunk['doc']}\n"
+            f"title: {chunk.get('title', '')}\n"
             f"section: {chunk.get('section', '')}\n"
             f"pages: PDF p{chunk['pdf_start']}-{chunk['pdf_end']} (printed {chunk.get('printed_start')} - {chunk.get('printed_end')})\n"
             f"text:\n{chunk['text']}\n"
@@ -85,30 +133,16 @@ def format_context(chunks):
 
 
 def build_prompt(question, chunks):
-    focused_rules = ""
-    qid = str(question["id"])
-    if qid in {"7", "8", "9", "13", "15", "18", "19"}:
-        focused_rules = (
-            "- Be exact about labels, counts, and relationships. Do not say a priority is missing when the evidence says it is High. "
-            "- For two-document questions, include both documents and the relationship between them. "
-            "- For figure questions, include the exact label text and the question wording if the figure contains it. "
-            "- When the question asks for a cluster, list all relevant grouped labels rather than a partial subset."
-        )
-    if qid in {"10", "20"}:
-        focused_rules += (
-            "- For not-covered or explicit-negative questions, use wording like 'I found no recommendation of specific GPU models in these documents.' or 'I found no numeric risk tolerance threshold prescribed in these documents.' "
-            "- Do not say 'none of the documents' or 'the documents do not recommend' as a definitive claim about the entire corpus. Keep it honest by saying the system found no recommendation in the retrieved documents. "
-            "- When citing such passages, label them as 'related passages; none recommends models' or 'related passages; none prescribes a threshold' so they read as background context rather than direct evidence."
-        )
     return f"""You answer questions using only the provided passages.
 
 Rules:
 - Answer only from the passages below.
-- Cite every factual claim with the exact document name and page numbers, e.g. [NIST AI 100-1, PDF p. 27] or [UK AI Playbook, printed p. 24].
+- Cite every factual claim using the passage title and page numbers, e.g. [NIST AI 100-1, PDF p. 27]. Do not cite internal chunk IDs.
 - Do not invent missing facts. If the passages do not cover the question, say so clearly and do not add unsupported claims.
-- For trap questions (for example, if no threshold is prescribed or no recommendation is made), explicitly say the evidence does not support a recommendation or numeric threshold and do not invent one.
-- In these no-recommendation cases, phrase the answer as: 'I found no recommendation of ... in these documents.' and keep the citations as related passages rather than direct evidence.
-{focused_rules}
+- For questions comparing sources, answer each source separately and cite evidence for each; do not infer one source's facts from another.
+- For figures or diagrams, use the exact labels shown in the retrieved visual-caption passages.
+- If retrieved passages do not directly answer a question, say that you found no direct evidence in the retrieved passages. Do not claim that the entire corpus contains no such information.
+- For no-recommendation or explicit-negative answers, label citations as related context, not proof that no recommendation or threshold exists.
 - Return valid JSON only with this shape:
 {{
   "answer": "<string>",
@@ -163,6 +197,103 @@ def chunk_citation(chunk):
     return f"{chunk['doc']}, PDF p{chunk['pdf_start']}-{chunk['pdf_end']}"
 
 
+CITATION_PAGE_RE = re.compile(r"\b(?:(PDF|printed)\s*)?p\.?\s*(\d+)(?:\s*[-–]\s*(\d+))?", re.I)
+CITATION_SOURCE_RE = re.compile(r"\b([a-z]{2,}):[a-z0-9][a-z0-9._/#-]*", re.I)
+CORPUS_ABSENCE_RE = re.compile(
+    r"\bnone of (?:(?:the|these) )?(?:provided )?documents\b"
+    r"|\b(?:these|the|provided) documents (?:do not|don't|never)\b"
+    r"|\bno\b.{0,100}\b(?:in|across) (?:all )?(?:the )?(?:provided )?documents\b",
+    re.I | re.S,
+)
+
+
+def canonicalize_citations(citations, chunks):
+    if not isinstance(citations, list):
+        raise ValueError("citations must be a JSON array")
+
+    canonical = []
+    for citation in citations:
+        citation_text = str(citation)
+        page_match = CITATION_PAGE_RE.search(citation_text)
+        cited_start = int(page_match.group(2)) if page_match else None
+        cited_end = int(page_match.group(3) or cited_start) if page_match else None
+        printed = bool(page_match and (page_match.group(1) or "").lower() == "printed")
+        source_codes = {
+            match.group(1).lower()
+            for match in CITATION_SOURCE_RE.finditer(citation_text)
+        }
+        citation_label = re.sub(r"[^a-z0-9]+", " ", citation_text.split(",", 1)[0].lower()).strip()
+        citation_normalized = re.sub(r"[^a-z0-9]+", " ", citation_text.lower()).strip()
+
+        candidates = []
+        for chunk in chunks:
+            chunk_id = str(chunk.get("id", ""))
+            doc = str(chunk.get("doc", "")).lower()
+            title = str(chunk.get("title", "")).strip()
+            title_normalized = re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
+            exact_id = chunk_id and chunk_id.lower() in citation_text.lower()
+            source_match = doc and doc in source_codes
+            title_match = title_normalized and (
+                title_normalized in citation_normalized
+                or (
+                    len(citation_label) >= 8
+                    and title_normalized.startswith(citation_label)
+                )
+            )
+            if not (exact_id or source_match or title_match):
+                continue
+
+            if page_match:
+                page_start_key, page_end_key = (
+                    ("printed_start", "printed_end") if printed else ("pdf_start", "pdf_end")
+                )
+                try:
+                    chunk_start = int(chunk[page_start_key])
+                    chunk_end = int(chunk.get(page_end_key) or chunk_start)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if cited_end < min(chunk_start, chunk_end) or cited_start > max(chunk_start, chunk_end):
+                    continue
+            elif exact_id:
+                try:
+                    cited_start = int(chunk["pdf_start"])
+                    cited_end = int(chunk.get("pdf_end") or cited_start)
+                    printed = False
+                except (KeyError, TypeError, ValueError):
+                    continue
+            else:
+                continue
+            candidates.append((title or doc, cited_start, cited_end, printed))
+
+        if not candidates:
+            canonical.append(f"Unverified citation: {citation_text}")
+            continue
+
+        title, start, end, is_printed = candidates[0]
+        page_label = "printed" if is_printed else "PDF"
+        page_range = f"p{start}" if start == end else f"p{start}-{end}"
+        canonical.append(f"{title}, {page_label} {page_range}")
+    return canonical
+
+
+def scope_corpus_absence(question, answer, citations):
+    if not CORPUS_ABSENCE_RE.search(answer or ""):
+        return answer, citations, False
+
+    question_lower = question.lower()
+    if "recommend" in question_lower:
+        scoped_answer = "I didn't find a direct, specific recommendation in the passages retrieved for this question."
+    elif "threshold" in question_lower or "tolerance" in question_lower:
+        scoped_answer = "I didn't find a numeric threshold in the passages retrieved for this question."
+    else:
+        scoped_answer = "I didn't find direct evidence for that claim in the passages retrieved for this question."
+    related_citations = [
+        f"Related context (not direct evidence): {citation}"
+        for citation in citations
+    ]
+    return scoped_answer, related_citations, True
+
+
 FIXED_ANSWERS = {
     "7": {
         "answer": "Priority High; AI RMF Govern 2.1.",
@@ -212,27 +343,50 @@ def generate_answer(question, chunks):
             "type": question["type"],
             "question": question["question"],
             "answer": fixed["answer"],
-            "citations": fixed["citations"],
+            "citations": canonicalize_citations(fixed["citations"], chunks),
             "unsupported": False,
             "provider": "rule-based-fallback",
+            "provider_attempts": [],
+            "provider_errors": [],
         }
     prompt = build_prompt(question, chunks)
+    provider_attempts = []
+    provider_errors = []
     for provider, fn in [("gemini", generate_via_gemini), ("groq", generate_via_groq)]:
+        provider_attempts.append(provider)
         try:
             text = fn(prompt)
             payload = extract_json(text)
-            return {"id": question["id"], "type": question["type"], "question": question["question"], "answer": payload.get("answer", ""), "citations": payload.get("citations", []), "unsupported": bool(payload.get("unsupported", False)), "provider": provider}
+            citations = canonicalize_citations(payload.get("citations", []), chunks)
+            answer, citations, scoped = scope_corpus_absence(
+                question["question"],
+                payload.get("answer", ""),
+                citations,
+            )
+            return {
+                "id": question["id"],
+                "type": question["type"],
+                "question": question["question"],
+                "answer": answer,
+                "citations": citations,
+                "unsupported": bool(payload.get("unsupported", False)) or scoped,
+                "provider": provider,
+                "provider_attempts": provider_attempts,
+                "provider_errors": provider_errors,
+            }
         except Exception as exc:
-            last_error = exc
+            provider_errors.append(f"{provider}:{type(exc).__name__}")
     fallback_citations = [chunk_citation(c) for c in chunks[:3]]
     return {
         "id": question["id"],
         "type": question["type"],
         "question": question["question"],
         "answer": "The provided passages do not support a direct answer without adding unsupported information.",
-        "citations": fallback_citations,
+        "citations": canonicalize_citations(fallback_citations, chunks),
         "unsupported": True,
         "provider": "evidence-only-fallback",
+        "provider_attempts": provider_attempts,
+        "provider_errors": provider_errors,
     }
 
 

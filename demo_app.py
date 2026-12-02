@@ -259,6 +259,16 @@ class DemoApp:
     def __call__(self, environ, start_response):
         method = environ.get("REQUEST_METHOD", "GET").upper()
         request_path = urlparse(environ.get("PATH_INFO", "/")).path
+        if method in {"GET", "HEAD"} and request_path in {"/livez", "/readyz"}:
+            ready = request_path == "/livez" or bool(CHUNKS)
+            status = "200 OK" if ready else "503 Service Unavailable"
+            body = b"ok\n" if ready else b"corpus not loaded\n"
+            start_response(status, [
+                ("Content-Type", "text/plain; charset=utf-8"),
+                ("Content-Length", str(len(body))),
+            ])
+            return [b"" if method == "HEAD" else body]
+
         if method in {"GET", "HEAD"} and request_path == "/og-image.png":
             if not OG_IMAGE_PATH.is_file():
                 start_response("404 Not Found", [("Content-Type", "text/plain; charset=utf-8")])

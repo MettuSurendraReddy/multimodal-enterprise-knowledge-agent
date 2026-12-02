@@ -1,0 +1,15 @@
+.git
+.gitignore
+.env
+.env.*
+.venv
+venv
+__pycache__
+.pytest_cache
+.mypy_cache
+embeddings
+cleaned
+results
+*.pdf
+*.docx
+*.npy
